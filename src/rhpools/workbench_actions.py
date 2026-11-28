@@ -33,9 +33,9 @@ V3_FACTORY = "0x1f7d7550b1b028f7571e69a784071f0205fd2efa"
 MINI_ROUTER2 = "0x5295e633dfb504298d4a1896ba0738acb6c89e6a"
 # eth_getCode(0x5295..., chain 4663), verified against
 # contracts/out/MiniRouter2.sol/MiniRouter2.json deployedBytecode.
-MINI_ROUTER2_CODE_HASH = (
-    "0xcd18201e5301c03549d7f4f92d9b6d657bf4a6df29f94add961bf8f46e81671f"
-)
+# MiniRouter2 was drained 2026-09-07. An impossible hash makes every add /
+# approval preflight fail closed ("bytecode does not match").
+MINI_ROUTER2_CODE_HASH = "0x" + "00" * 32
 QUOTE_TTL_S = 120
 MAX_QUOTES = 512
 MIN_TICK = -887272
