@@ -1600,10 +1600,13 @@ class MarketStore:
     ) -> RollingPruneBatch:
         """Delete one bounded batch of history no retained reader can use.
 
-        Events of an active position stay canonical: accounting can replay their
-        position without inventing its opening state. Closed positions keep only
-        their materialized summaries. The cursor is monotonic so a restart does
-        not rescan the old side of a multi-terabyte event index.
+        Events mapped to an accounting position are never pruned: accounting
+        replays a position from its full event history (reorgs, revisions,
+        schema bumps), so dropping a closed position's events would let a
+        later replay erase or rewrite its stored results. Only unaccounted
+        rows (swaps, checkpoints) fall below the floor. The cursor is
+        monotonic so a restart does not rescan the old side of a
+        multi-terabyte event index.
         """
         if limit < 1 or limit > 512:
             raise ValueError("history prune batch must delete 1 to 512 events")
@@ -1641,8 +1644,7 @@ class MarketStore:
         )
         active = (
             "EXISTS(SELECT 1 FROM lp_accounting_event_keys k "
-            "JOIN lp_accounting_positions p ON p.position_key=k.position_key "
-            "WHERE k.event_id=events.id AND p.active_episode_id IS NOT NULL)"
+            "WHERE k.event_id=events.id)"
             if account_tables else "0"
         )
         rows = connection.execute(
@@ -1659,6 +1661,18 @@ class MarketStore:
                 "DELETE FROM coverage_intervals WHERE lane='history' AND end_block<?",
                 (floor_block,),
             )
+            # Coverage that straddles the floor now starts at it. The floor
+            # block holds retained events, so its header survives and status
+            # can still resolve the window's start timestamp.
+            floor_hash = connection.execute(
+                "SELECT hash FROM blocks WHERE number=?", (floor_block,),
+            ).fetchone()
+            if floor_hash is not None:
+                connection.execute(
+                    "UPDATE OR REPLACE coverage_intervals SET start_block=?,start_hash=? "
+                    "WHERE start_block<? AND end_block>=?",
+                    (floor_block, str(floor_hash[0]), floor_block, floor_block),
+                )
             history = self._metadata(connection, "cursor:history", {})
             if isinstance(history, dict):
                 updated = dict(history)
@@ -1682,30 +1696,15 @@ class MarketStore:
         tx_hashes = tuple(str(row["tx_hash"]) for row in rows)
         marks = ",".join("?" for _ in ids)
         if account_tables:
-            # Materialized closed episodes remain queryable. The raw effect,
-            # event key and gas row do not. An open episode never reaches this
-            # batch because its source event is protected by the query above.
-            closed_effects = (
-                "event_id IN (" + marks + ") AND (episode_id IS NULL OR EXISTS("
-                "SELECT 1 FROM lp_accounting_episodes ep WHERE ep.id="
-                "lp_accounting_effects.episode_id AND ep.closed_at<?))"
-            )
+            # Accounted events are protected above, so their effects, keys and
+            # gas rows stay. A gas row goes only with a transaction that no
+            # retained effect references.
             connection.execute(
                 "DELETE FROM lp_accounting_tx_costs WHERE tx_hash IN ("
                 + ",".join("?" for _ in tx_hashes) + ") AND NOT EXISTS("
-                "SELECT 1 FROM lp_accounting_effects x JOIN "
-                "lp_accounting_episodes ep ON ep.id=x.episode_id "
-                "WHERE x.tx_hash=lp_accounting_tx_costs.tx_hash "
-                "AND ep.closed_at IS NULL)",
+                "SELECT 1 FROM lp_accounting_effects x "
+                "WHERE x.tx_hash=lp_accounting_tx_costs.tx_hash)",
                 tx_hashes,
-            )
-            connection.execute(
-                "DELETE FROM lp_accounting_effects WHERE " + closed_effects,
-                (*ids, floor_timestamp),
-            )
-            connection.execute(
-                "DELETE FROM lp_accounting_event_keys WHERE event_id IN (" + marks + ")",
-                ids,
             )
 
         for table in (*SAMPLE_PRUNE_TABLES, "lp_price_marks"):
@@ -4736,17 +4735,27 @@ class MarketStore:
             "FROM coverage_intervals GROUP BY lane",
         ).fetchall()
         coverage: dict[str, dict[str, Any]] = {}
+        # Rows below the retention floor are gone, so coverage starts at the
+        # floor no matter what an older interval still records.
+        floor_block = int(metadata.get("history_floor_block") or 0)
+        floor_timestamp = metadata.get("history_floor_timestamp")
         for row in intervals:
-            first_header = connection.execute(
-                "SELECT timestamp FROM blocks WHERE number=?", (row["first"],),
-            ).fetchone()
+            first = row["first"]
+            first_timestamp = None
+            if floor_block and first is not None and int(first) <= floor_block <= int(row["last"]):
+                first, first_timestamp = floor_block, floor_timestamp
+            if first_timestamp is None:
+                first_header = connection.execute(
+                    "SELECT timestamp FROM blocks WHERE number=?", (first,),
+                ).fetchone()
+                first_timestamp = first_header["timestamp"] if first_header else None
             last_header = connection.execute(
                 "SELECT timestamp FROM blocks WHERE number=?", (row["last"],),
             ).fetchone()
             coverage[row["lane"]] = {
-                "from_block": row["first"],
+                "from_block": first,
                 "to_block": row["last"],
-                "from": first_header["timestamp"] if first_header else None,
+                "from": first_timestamp,
                 "to": last_header["timestamp"] if last_header else None,
             }
         indexed_head = live.get("block_number") if isinstance(live, dict) else None

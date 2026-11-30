@@ -571,3 +571,123 @@ def test_history_prune_waits_until_backfill_reaches_its_target(twins):
         assert app.store.read().execute(count).fetchone()[0] < before
     finally:
         app.close()
+
+
+def history_floor(app, now):
+    return app.store.read().execute(
+        "SELECT block_number,timestamp FROM events INDEXED BY lp_events_time "
+        "WHERE timestamp>=? ORDER BY timestamp,block_number LIMIT 1",
+        (now - 7 * DAY,),
+    ).fetchone()
+
+
+def test_history_pruning_never_drops_accounted_events(twins):
+    # Accounting replays a position from all of its events; a closed
+    # position's mint below the floor must survive for that replay.
+    now, control, pruned, _next_block = twins
+    reference = service(control)
+    app = service(pruned)
+    keyed = (
+        "SELECT e.id FROM events e JOIN lp_accounting_event_keys k "
+        "ON k.event_id=e.id ORDER BY e.id"
+    )
+    try:
+        floor = history_floor(app, now)
+        expected = [tuple(row) for row in reference.store.read().execute(keyed)]
+        assert any(
+            row[0] < floor["block_number"] for row in reference.store.read().execute(
+                "SELECT e.block_number FROM events e JOIN lp_accounting_event_keys k "
+                "ON k.event_id=e.id",
+            )
+        )
+        prune_history_all(app, floor["block_number"], floor["timestamp"])
+        assert [tuple(row) for row in app.store.read().execute(keyed)] == expected
+        for table in ACCOUNTING_TABLES:
+            assert table_rows(app, table) == table_rows(reference, table), table
+        # Unaccounted rows below the floor are still pruned.
+        assert app.store.read().execute(
+            "SELECT COUNT(*) FROM events WHERE block_number<?", (floor["block_number"],),
+        ).fetchone()[0] < reference.store.read().execute(
+            "SELECT COUNT(*) FROM events WHERE block_number<?", (floor["block_number"],),
+        ).fetchone()[0]
+    finally:
+        reference.close()
+        app.close()
+
+
+def _drop_events_like_old_prune(app, key, floor_block, kinds):
+    with app.store.transaction() as conn:
+        ids = [row[0] for row in conn.execute(
+            "SELECT e.id FROM events e JOIN lp_accounting_event_keys k ON k.event_id=e.id "
+            "WHERE k.position_key=? AND e.block_number<? AND e.kind IN ("
+            + ",".join("?" for _ in kinds) + ")",
+            (key, floor_block, *kinds),
+        )]
+        assert ids
+        marks = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM lp_accounting_event_keys WHERE event_id IN ({marks})", ids)
+        conn.execute(f"DELETE FROM events WHERE id IN ({marks})", ids)
+        app.store._set_metadata(conn, "history_floor_block", floor_block)
+
+
+@pytest.mark.parametrize("kinds", [("add",), ("add", "remove", "collect")])
+def test_replay_refuses_history_pruned_by_older_builds(twins, kinds):
+    # Databases pruned before accounted events were protected hold closed
+    # positions whose opening events are gone. A full replay (reorg,
+    # revision, bootstrap) must keep their stored results.
+    now, _control, pruned, _next_block = twins
+    app = service(pruned)
+    key = "v3:c40"
+    try:
+        floor = history_floor(app, now)
+        before = {
+            table: table_rows(app, table, f"position_key='{key}'")
+            for table in ("lp_accounting_positions", "lp_accounting_episodes")
+        }
+        assert before["lp_accounting_episodes"]
+        _drop_events_like_old_prune(app, key, floor["block_number"], kinds)
+
+        with app.store.transaction() as conn:
+            app.book._rebuild_position(conn, key)
+        for table, rows in before.items():
+            assert table_rows(app, table, f"position_key='{key}'") == rows, table
+
+        with app.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO lp_accounting_pending(position_key,generation,append_only,"
+                "cost_only,requested_revision,requested_epoch,priority_block,"
+                "priority_tx_index,priority_log_index) VALUES(?,1,0,0,0,0,0,0,0)",
+                (key,),
+            )
+        prepared = app.book._prepare_pending(key)
+        assert prepared is not None and prepared.writes is None
+    finally:
+        app.close()
+
+
+def test_status_reports_the_retention_floor_as_coverage_start(twins):
+    # Production's live interval starts long before the floor; pruning used
+    # to delete its start header, so every window reported from=None.
+    now, _control, pruned, next_block = twins
+    app = service(pruned)
+    try:
+        with app.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO coverage_intervals(lane,start_block,end_block,start_hash,end_hash) "
+                "VALUES('live',?,?,?,?)",
+                (FIRST_BLOCK, next_block - 1, header(FIRST_BLOCK, 0)["hash"],
+                 header(next_block - 1, 0)["hash"]),
+            )
+        floor = history_floor(app, now)
+        prune_history_all(app, floor["block_number"], floor["timestamp"])
+        status = app.store.status()
+        assert status["history_from"] == floor["timestamp"]
+        live = status["coverage"]["live"]
+        assert live["from_block"] == floor["block_number"]
+        assert live["from"] == floor["timestamp"]
+        # Stored intervals were clamped to the floor too.
+        assert app.store.read().execute(
+            "SELECT MIN(start_block) FROM coverage_intervals WHERE lane='live'",
+        ).fetchone()[0] == floor["block_number"]
+    finally:
+        app.close()

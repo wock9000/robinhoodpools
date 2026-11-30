@@ -2297,6 +2297,12 @@ class AccountBook:
                         writes, tx_hashes,
                     )
             events = self._event_rows(conn, position_key)
+            if self._history_truncated(conn, position_key, events):
+                # Keep the stored results; publish only the gas refresh.
+                return _PreparedProjection(
+                    position_key, int(pending["generation"]), epoch,
+                    None, tx_hashes,
+                )
             writes = _ReplayWrites(position_key)
             if events:
                 self._derive(
@@ -3282,6 +3288,8 @@ class AccountBook:
         refresh_values: bool = True, clear: bool = True,
     ) -> tuple[set[str], set[str]]:
         events = self._event_rows(conn, key, ancestor=ancestor)
+        if self._history_truncated(conn, key, events):
+            return set(), set()
         if events:
             return self._derive(
                 conn, key, events, None, refresh_values=refresh_values,
@@ -3300,6 +3308,39 @@ class AccountBook:
             conn.execute("DELETE FROM lp_accounting_positions WHERE position_key=?", (key,))
             return affected_txs, set()
         return set(), set()
+
+    def _history_truncated(
+        self, conn: sqlite3.Connection, key: str,
+        events: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """True when retention pruning removed events a full replay needs.
+
+        A replay starts from an empty state, so it must see the event that
+        opened the position's first stored episode. Older builds pruned closed
+        positions' events; replaying what survived would replace or delete
+        their stored results, so the replay is refused and the rows are kept.
+        """
+        floor = self._store_metadata_int(conn, "history_floor_block")
+        if floor <= 0:
+            return False
+        opened = conn.execute(
+            "SELECT opened_block,opened_tx_index,opened_log_index "
+            "FROM lp_accounting_episodes WHERE position_key=? "
+            "ORDER BY opened_block,opened_tx_index,opened_log_index LIMIT 1",
+            (key,),
+        ).fetchone()
+        if opened is None or int(opened[0]) >= floor:
+            return False
+        first = events[0] if events else None
+        if first is not None and (
+            int(first["block_number"]), int(first["tx_index"]), int(first["log_index"]),
+        ) <= (int(opened[0]), int(opened[1]), int(opened[2])):
+            return False
+        logger.warning(
+            "accounting replay of %s refused: its history before block %d was pruned",
+            key, floor,
+        )
+        return True
 
     @staticmethod
     def _new_state(key: str, event: Mapping[str, Any]) -> dict[str, Any]:
