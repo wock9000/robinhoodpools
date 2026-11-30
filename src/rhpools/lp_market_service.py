@@ -21,6 +21,7 @@ from typing import Any
 
 from .lp_chain import NATIVE, UNISWAP_V3_FACTORY, USDG, WETH, WETH_USDG_POOL
 from .lp_market_store import MarketStoreError, _insert_rows
+from .lp_stocks import anchor_expiry, is_tokenized_stock, open_seconds
 from .workbench_market import _price_from_sqrt
 
 WINDOWS = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000, "all": None}
@@ -150,6 +151,37 @@ _MAX_TOKEN_USD = 1e9
 
 def _plausible_usd(price):
     return price if price is not None and 0 < price <= _MAX_TOKEN_USD else None
+
+
+# A USDG pool sets a token's dollar mark only with at least this much USDG
+# within 2% of its price (the smaller of the in-range depth and the pool's
+# USDG balance), and only while it is the token's deepest anchor pool. Dust
+# side pools and narrow-range seeding cannot move the app-wide mark.
+MIN_ANCHOR_DEPTH_USD = 1_000.0
+_ANCHOR_BAND = math.sqrt(1.02)
+_ANCHOR_MAX_AGE_S = 300
+
+
+def _anchor_fresh(token, mark_timestamp, event_timestamp):
+    """Anchors expire after 300 s; a stock's only count open-market seconds."""
+    age = int(event_timestamp) - int(mark_timestamp)
+    if age < 0:
+        return False
+    if is_tokenized_stock(token):
+        age = open_seconds(int(mark_timestamp), int(event_timestamp))
+    return age <= _ANCHOR_MAX_AGE_S
+
+
+def _usdg_depth(pool, liquidity, sqrt):
+    """USDG that moves a V3 USDG pool's price 2% at constant in-range liquidity."""
+    if not liquidity or not _tradeable_sqrt(sqrt):
+        return None
+    root = int(sqrt) / 2**96
+    if pool["token1"] == USDG:
+        raw, decimals = int(liquidity) * root * (_ANCHOR_BAND - 1), pool["decimals1"]
+    else:
+        raw, decimals = int(liquidity) / root * (1 - 1 / _ANCHOR_BAND), pool["decimals0"]
+    return raw / 10 ** int(decimals)
 
 
 def _batches(values, size=500):
@@ -446,8 +478,8 @@ class PriceProjection:
         if heads is not None and token in heads:
             head = heads[token]
             if head is None or _order(event) > _order(head):
-                if head is not None and (
-                    0 <= int(event["timestamp"]) - int(head["timestamp"]) <= 300
+                if head is not None and _anchor_fresh(
+                    token, head["timestamp"], event["timestamp"],
                 ):
                     return head["price_usd"]
                 return None
@@ -456,7 +488,7 @@ class PriceProjection:
             "(block_number,tx_index,log_index)<=(?,?,?) ORDER BY block_number DESC,"
             "tx_index DESC,log_index DESC LIMIT 1", (token, *_order(event)),
         ).fetchone()
-        if row is not None and 0 <= int(event["timestamp"]) - row["timestamp"] <= 300:
+        if row is not None and _anchor_fresh(token, row["timestamp"], event["timestamp"]):
             return row["price_usd"]
         return None
 
@@ -488,6 +520,49 @@ class PriceProjection:
             return None
         token = pool["token1"] if pool["token0"] == USDG else pool["token0"]
         return None if token == WETH and pool["id"] != WETH_USDG_POOL else token
+
+    @classmethod
+    def _anchor_depth(cls, conn, pool, liquidity, sqrt, block_number):
+        depth = _usdg_depth(pool, liquidity, sqrt)
+        if depth is None:
+            return None
+        balance = conn.execute(
+            "SELECT balance0,balance1 FROM pool_balances INDEXED BY pool_balances_latest_idx "
+            "WHERE pool_id=? AND block_number<=? ORDER BY block_number DESC LIMIT 1",
+            (pool["id"], int(block_number)),
+        ).fetchone()
+        if balance is None:
+            return None
+        side = 0 if pool["token0"] == USDG else 1
+        held = int(balance[side]) / 10 ** int(pool[f"decimals{side}"])
+        return min(depth, held)
+
+    @classmethod
+    def _anchor_source(cls, conn, pool, token, event, liquidity, sqrt):
+        """True when this pool may set ``token``'s dollar mark at ``event``."""
+        if pool["id"] == WETH_USDG_POOL:
+            return True
+        block = int(event["block_number"])
+        depth = cls._anchor_depth(conn, pool, liquidity, sqrt, block)
+        if depth is None or depth < MIN_ANCHOR_DEPTH_USD:
+            return False
+        siblings = conn.execute(
+            "SELECT p.*,s.liquidity AS state_liquidity,s.sqrt_price_x96 AS state_sqrt "
+            "FROM pools p JOIN lp_pool_state s ON s.pool_id=p.id "
+            "WHERE p.protocol='v3' AND p.id<>? AND "
+            "((p.token0=? AND p.token1=?) OR (p.token0=? AND p.token1=?))",
+            (pool["id"], USDG, token, token, USDG),
+        ).fetchall()
+        for row in siblings:
+            sibling = dict(row)
+            if cls._anchor_token(sibling) != token:
+                continue
+            other = cls._anchor_depth(
+                conn, sibling, sibling["state_liquidity"], sibling["state_sqrt"], block,
+            )
+            if other is not None and other > depth:
+                return False
+        return True
 
     @staticmethod
     def _sample_prune_block(conn):
@@ -783,11 +858,15 @@ class PriceProjection:
                 )
             else:
                 sample_rows.append(sample_row)
-            # Only active direct USDG pools seed cross-pair marks. Arbitrary
-            # graph cycles and empty-pool geometry never become dollar oracles.
+            # Only the deepest active direct USDG pool of a token, above the
+            # depth floor, seeds cross-pair marks. Arbitrary graph cycles,
+            # empty-pool geometry and dust side pools never become dollar
+            # oracles.
             if anchor_token is not None and valuation_ratio is not None:
                 price = price0 if anchor_token == pool["token0"] else price1
-                if _plausible_usd(price) is not None:
+                if _plausible_usd(price) is not None and self._anchor_source(
+                    conn, pool, anchor_token, event, active_liquidity, sqrt,
+                ):
                     mark_row = (
                         anchor_token, event["id"], pool["id"], *_order(event),
                         event["timestamp"], price, basis,
@@ -1287,7 +1366,8 @@ class PriceProjection:
                 ).fetchone()
                 upper = tuple(following[:3]) if following else (2**63 - 1, 0, 0)
                 timestamp = int(change["timestamp"])
-                until = min(timestamp + 300, int(following[3])) if following else timestamp + 300
+                expiry = anchor_expiry(token, timestamp, _ANCHOR_MAX_AGE_S)
+                until = min(expiry, int(following[3])) if following else expiry
                 # A USD anchor expires after 300 seconds. Seek that time window
                 # rather than scanning from an old block to the chain tip while
                 # holding the sole writer. Separate marks must not bridge an

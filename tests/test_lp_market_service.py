@@ -921,6 +921,7 @@ def test_older_quote_anchor_reprices_cross_pool_successor(tmp_path):
         cross = {**pools()[0], "id": "0x" + "45" * 20, "address": "0x" + "45" * 20,
                  "token1": "0x" + "56" * 20, "symbol1": "OTHER"}
         app.store.upsert_pools([*pools(), cross])
+        fund(app, V3, 10**12)
         now = int(time.time()) - 60
         old, recent = header(99, now), header(100, now + 1)
         app.store.ingest([recent], [swap(recent, cross["id"], "v3")])
@@ -931,6 +932,108 @@ def test_older_quote_anchor_reprices_cross_pool_successor(tmp_path):
         row = app.tape({"kind": "all"})["rows"][0]
         assert row["volume_usd"] == pytest.approx(404)
         assert row["fees_usd"] == pytest.approx(1.212)
+    finally:
+        app.close()
+
+
+def fund(app, pool_id, usdg_raw, block=1):
+    """Record the pool's USDG (token1) balance as the balance lane would."""
+    with app.store.transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO pool_balances"
+            "(pool_id,block_number,block_hash,balance0,balance1) VALUES(?,?,?,?,?)",
+            (pool_id, block, "0x" + "00" * 32, "0", str(usdg_raw)),
+        )
+
+
+def anchor_pool(pool_id, token=TOKEN, fee_ppm=10_000):
+    return {**pools()[0], "id": pool_id, "address": pool_id, "token0": token,
+            "fee_ppm": fee_ppm}
+
+
+def cross_pool(token=TOKEN):
+    return {**pools()[0], "id": "0x" + "45" * 20, "address": "0x" + "45" * 20,
+            "token0": token, "token1": "0x" + "56" * 20, "symbol1": "OTHER"}
+
+
+def cross_price(app):
+    return app.store.read().execute(
+        "SELECT price0_usd FROM events WHERE pool_id=?", ("0x" + "45" * 20,),
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize(("side_liquidity", "side_usdg"), [
+    # A dust pool: deep in-range liquidity but $5 of USDG.
+    (10**12, 5 * 10**6),
+    # Funded and above the floor, but shallower than the main pool.
+    (10**10, 10**12),
+])
+def test_side_usdg_pool_cannot_set_the_token_mark(tmp_path, side_liquidity, side_usdg):
+    app = service(tmp_path / "market.sqlite")
+    side = "0x" + "67" * 20
+    try:
+        app.store.upsert_pools([*pools(), anchor_pool(side), cross_pool()])
+        fund(app, V3, 10**12)
+        fund(app, side, side_usdg)
+        now = int(time.time()) - 120
+        blocks = [header(10 + step, now + step) for step in range(3)]
+        app.store.ingest([blocks[0]], [{**swap(blocks[0], V3, "v3"), "sqrt_price_x96": str(2 << 96)}])
+        app.store.ingest([blocks[1]], [{
+            **swap(blocks[1], side, "v3"), "sqrt_price_x96": str(20 << 96),
+            "liquidity": str(side_liquidity),
+        }])
+        app.store.ingest([blocks[2]], [swap(blocks[2], cross_pool()["id"], "v3")])
+        assert cross_price(app) == pytest.approx(4)
+        assert {row[0] for row in app.store.read().execute(
+            "SELECT pool_id FROM lp_price_marks WHERE token=?", (TOKEN,),
+        )} == {V3}
+    finally:
+        app.close()
+
+
+def test_unfunded_usdg_pool_sets_no_mark(tmp_path):
+    app = service(tmp_path / "market.sqlite")
+    try:
+        app.store.upsert_pools([*pools(), cross_pool()])
+        now = int(time.time()) - 120
+        first, second = header(10, now), header(11, now + 1)
+        app.store.ingest([first], [{**swap(first, V3, "v3"), "sqrt_price_x96": str(2 << 96)}])
+        app.store.ingest([second], [swap(second, cross_pool()["id"], "v3")])
+        assert cross_price(app) is None
+    finally:
+        app.close()
+
+
+NVDA = "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec"
+
+
+def _new_york(*parts):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return int(datetime(*parts, tzinfo=ZoneInfo("America/New_York")).timestamp())
+
+
+@pytest.mark.parametrize(("token", "valued_at", "expected"), [
+    # The stock market closed two minutes after the mark: still fresh Saturday.
+    (NVDA, (2026, 11, 28, 12, 0), 4),
+    # Ten open minutes after Sunday's open (twelve in total): stale.
+    (NVDA, (2026, 11, 29, 20, 10), None),
+    # Within the open week, stocks age like any token.
+    (NVDA, (2026, 11, 27, 19, 59), 4),
+    # Other tokens keep the 300 wall-clock seconds.
+    (TOKEN, (2026, 11, 28, 12, 0), None),
+])
+def test_stock_anchor_age_counts_open_market_seconds(tmp_path, token, valued_at, expected):
+    app = service(tmp_path / "market.sqlite")
+    try:
+        app.store.upsert_pools([anchor_pool(V3, token, 3_000), cross_pool(token)])
+        fund(app, V3, 10**12)
+        marked = _new_york(2026, 11, 27, 19, 58)
+        first, second = header(10, marked), header(11, _new_york(*valued_at))
+        app.store.ingest([first], [{**swap(first, V3, "v3"), "sqrt_price_x96": str(2 << 96)}])
+        app.store.ingest([second], [swap(second, cross_pool()["id"], "v3")])
+        price = cross_price(app)
+        assert price == (pytest.approx(expected) if expected is not None else None)
     finally:
         app.close()
 
