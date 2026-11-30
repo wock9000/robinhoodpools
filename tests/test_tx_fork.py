@@ -35,6 +35,7 @@ from rhpools.tx_chain import (
 from rhpools.tx_core import Fill, LpQuote, SwapQuote, TxCore
 from rhpools.tx_plan import Call, LpIntent, LpOp, Signatures, SwapIntent, TxError, TxPolicy, TxRefusal
 from rhpools.tx_routes import RouteBook, Side
+from rhpools.tx_trade_store import TradeStore
 
 FOUNDRY = os.path.expanduser("~/.foundry/bin")
 ANVIL = shutil.which("anvil") or os.path.join(FOUNDRY, "anvil")
@@ -281,6 +282,8 @@ def test_holder_tiers_pay_exact_fee_and_receive_quoted_output(core, fork, tmp_pa
     clock = Clock(time.time())
     gate = Gate(tmp_path / "fee-tiers.sqlite", owner=OWNER, rpc_url=fork.rpc.url, hosts=frozenset(),
                 rpc=fork.rpc.call, clock=clock)
+    store = TradeStore(tmp_path / "trades.sqlite")
+    core.trade_store = store
     try:
         parsed = GatePolicy.parse({
             "version": 1, "token": STANDIN_TOKEN, "decimals": 18,
@@ -300,6 +303,8 @@ def test_holder_tiers_pay_exact_fee_and_receive_quoted_output(core, fork, tmp_pa
             assert quote.to_json()["fee_bps"] == bps
             assert quote.amounts.rhpools_fee.amount == amount * bps // 10_000
             assert fill.amounts.net_out == quote.amounts.net_out
+            # Every tier's swap is stored in the wallet's trade history.
+            assert fill.hash in [row["hash"] for row in store.history(fork.user)]
         quote = core.quote(swap(fork.user, Side.BUY, ITH, NATIVE, amount),
                            policy=replace(core.policy, fee_bps=50))
         fork.rpc.call("anvil_setStorageAt", [STANDIN_TOKEN, balance_slot(fork.user), "0x" + "00" * 32])
@@ -311,6 +316,7 @@ def test_holder_tiers_pay_exact_fee_and_receive_quoted_output(core, fork, tmp_pa
         assert prepared.transaction["data"] == "0x" + core.swaps.finalize(
             quote.plan, quote.amounts.min_out, Signatures()).calldata().hex()
     finally:
+        core.trade_store = None
         gate.close()
 
 
@@ -319,7 +325,8 @@ def swap(wallet: str, side: Side, token: str, quote_currency: str, amount_in: in
 
 
 def expect_steps(fork: Fork, quote, permit_tokens: dict[str, int]) -> None:
-    approvals = sum(1 for t, amount in permit_tokens.items() if int.from_bytes(fork.call(t, tc.erc20_allowance(fork.user, tc.PERMIT2)), "big") < amount)
+    # Permit2 is approved for exactly the permitted amount.
+    approvals = sum(1 for t, amount in permit_tokens.items() if int.from_bytes(fork.call(t, tc.erc20_allowance(fork.user, tc.PERMIT2)), "big") != amount)
     permit = ["permit"] if permit_tokens else []
     assert [s.kind for s in quote.steps] == ["approve"] * approvals + permit + ["send"]
 
@@ -495,6 +502,7 @@ def test_min_out_plus_one_reverts(core, fork, side, token, quote_currency, amoun
             trade(core, fork, swap(fork.user, Side.BUY, token, NATIVE, 10**16))
         amount = fork.balance(token, fork.user) // 10
     quote = core.quote(swap(fork.user, side, token, quote_currency, amount, slippage_bps=0))
+    approve_on_fork(fork, quote)
     sig = fork.sign(quote.step("permit").typed_data) if quote.plan.permit else None
     exact = core.swaps.finalize(quote.plan, quote.amounts.net_out, Signatures(permit=sig))
     assert core.sim.run(fork.user, (), Call(exact.to, exact.calldata(), exact.value), "latest").ok
@@ -513,6 +521,7 @@ def test_expired_deadline_reverts(core, fork):
 def test_prepare_is_idempotent_and_fails_after_landing(core, fork):
     held = fork.balance(ITH, fork.user)
     quote = core.quote(swap(fork.user, Side.SELL, ITH, NATIVE, held // 10))
+    approve_on_fork(fork, quote)
     sigs = Signatures(permit=fork.sign(quote.step("permit").typed_data))
     first = core.prepare(quote.quote_id, fork.user, sigs)
     second = core.prepare(quote.quote_id, fork.user, sigs)
@@ -520,7 +529,15 @@ def test_prepare_is_idempotent_and_fails_after_landing(core, fork):
     assert fork.send(first.transaction)["status"] == "0x1"
     with pytest.raises(TxError) as err:
         core.prepare(quote.quote_id, fork.user, sigs)
-    assert err.value.code == "bad_signature"
+    # The landed swap spent its exact Permit2 allowance, so a replay is
+    # refused before the (now used) permit nonce is even checked.
+    assert err.value.code == "approve_pending"
+
+
+def approve_on_fork(fork: Fork, quote) -> None:
+    for step in quote.steps:
+        if step.kind == "approve":
+            assert fork.send(step.tx)["status"] == "0x1"
 
 
 def lp(wallet: str, op: LpOp, pool_id: str, **kw) -> LpIntent:
@@ -626,7 +643,8 @@ def test_v4_posm_lifecycle_with_permit_batch(core, fork):
     assert lp_bound_probe(core, fork, probe, (probe.amounts.amount0 - 1, probe.amounts.amount1), sig).revert.kind == "slippage"
     inc = lp(fork.user, LpOp.INCREASE, V4_ETH_USDG, token_id=token_id, amount0=eth // 2, amount1=usdg // 2)
     quote, _ = lp_round_trip(core, fork, inc)
-    assert quote.amounts.liquidity > 0 and [s.kind for s in quote.steps] == ["permit", "send"]
+    # The mint consumed its exact Permit2 allowance, so the increase approves again.
+    assert quote.amounts.liquidity > 0 and [s.kind for s in quote.steps] == ["approve", "permit", "send"]
     probe = core.quote(inc)
     sig = fork.sign(probe.step("permit").typed_data)
     assert lp_bound_probe(core, fork, probe, (probe.amounts.amount0, probe.amounts.amount1 - 1), sig).revert.kind == "slippage"
