@@ -13,7 +13,7 @@ from eth_abi import encode
 
 from .lp_math import Q96, amount0_delta, amount1_delta, sqrt_ratio_at_tick
 from .tx_chain import (
-    ADDRESS_THIS, CONTRACT_BALANCE, MAX_UINT128, MAX_UINT256, MSG_SENDER, NATIVE,
+    ADDRESS_THIS, CONTRACT_BALANCE, MAX_UINT128, MSG_SENDER, NATIVE,
     NFPM_BY_FACTORY, OPEN_DELTA, PANCAKE_SMART_ROUTER, PERMIT2, POOL_MANAGER, POSM,
     SLIPSTREAM_SWAP_ROUTER, V3_ROUTER_BY_FACTORY,
     TOPIC_NFPM_COLLECT, TOPIC_NFPM_DECREASE, TOPIC_NFPM_INCREASE, TOPIC_PANCAKE_SWAP,
@@ -594,9 +594,10 @@ class SwapPlanner:
         else:
             commands.append(Permit2TransferFrom(currency_in, ADDRESS_THIS, intent.amount_in))
             permit = PermitSingle(PermitDetails(currency_in, intent.amount_in, deadline, permit_nonce), UR, deadline)
-            approvals = (ApprovalNeed(currency_in, PERMIT2, MAX_UINT256, intent.amount_in),)
+            # Exact ERC20 allowance to Permit2: nothing outlives this trade.
+            approvals = (ApprovalNeed(currency_in, PERMIT2, intent.amount_in, intent.amount_in),)
             staging = (
-                Call(currency_in, erc20_approve(PERMIT2, MAX_UINT256)),
+                Call(currency_in, erc20_approve(PERMIT2, intent.amount_in)),
                 Call(PERMIT2, permit2_approve(currency_in, UR, intent.amount_in, deadline)),
             )
         fee_currency = held
@@ -850,11 +851,11 @@ class LpPlanner:
             )
             if details:
                 permit = PermitBatch(details, POSM, deadline)
-                approvals = tuple(ApprovalNeed(d.token, PERMIT2, MAX_UINT256, d.amount) for d in details)
+                approvals = tuple(ApprovalNeed(d.token, PERMIT2, d.amount, d.amount) for d in details)
                 staging = tuple(
                     call
                     for d in details
-                    for call in (Call(d.token, erc20_approve(PERMIT2, MAX_UINT256)), Call(PERMIT2, permit2_approve(d.token, POSM, d.amount, deadline)))
+                    for call in (Call(d.token, erc20_approve(PERMIT2, d.amount)), Call(PERMIT2, permit2_approve(d.token, POSM, d.amount, deadline)))
                 )
         else:
             assert position is not None

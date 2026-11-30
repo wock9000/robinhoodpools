@@ -34,7 +34,7 @@ from .tx_chain import (
     posm_position_liquidity, selector, state_view_slot0, UR_V2_FACTORY, UR_V3_FACTORY,
 )
 from .tx_plan import (
-    Amounts, Call, FeeLeg, Ledger, LpAmounts, LpIntent, LpOp, LpPlanner, LpShape, Plan,
+    Amounts, ApprovalNeed, Call, FeeLeg, Ledger, LpAmounts, LpIntent, LpOp, LpPlanner, LpShape, Plan,
     PositionState, Signatures, Split, SplitLeg, SwapIntent, SwapPlanner, SwapShape, TxError, TxPolicy,
     TxRefusal, impact_bps, min_out_for, split_amounts, swap_amounts,
 )
@@ -348,6 +348,17 @@ def _signed24(value: int) -> int:
     return value - (1 << 24) if value >= 1 << 23 else value
 
 
+def _approval_due(plan_to: str, need: ApprovalNeed, allowance: int) -> bool:
+    """Approve when the allowance is short, or larger than this trade needs.
+
+    Router and Permit2 allowances are set to the exact amount, which also
+    shrinks an older unlimited allowance the wallet still carries.
+    """
+    if allowance < need.required:
+        return True
+    return need.spender in (plan_to, PERMIT2) and allowance != need.approve_amount
+
+
 def allocate_split(routes: list[Route], curves: list[list[int | None]], amount: int) -> Split:
     counts = [0] * len(routes)
     for _ in range(SPLIT_STEPS):
@@ -522,7 +533,7 @@ class TxCore:
         steps: list[Step] = []
         for need in plan.approvals:
             allowance = self._allowance(need.token, wallet, need.spender, tag)
-            if allowance < need.required or (plan.to == need.spender and allowance != need.approve_amount):
+            if _approval_due(plan.to, need, allowance):
                 steps.append(Step("approve", tx=self._tx(wallet, need.token, erc20_approve(need.spender, need.approve_amount))))
         typed = plan.permit_typed_data()
         if typed is not None:
@@ -958,7 +969,7 @@ class TxCore:
         if not batch_approval:
             for need in quote.plan.approvals:
                 allowance = self._allowance(need.token, wallet, need.spender, "latest")
-                if allowance < need.required or (quote.plan.to == need.spender and allowance != need.approve_amount):
+                if _approval_due(quote.plan.to, need, allowance):
                     raise TxError("approve_pending", f"approve {need.token} for {need.spender} first")
         if isinstance(quote, SwapQuote):
             plan = self.swaps.finalize(quote.plan, quote.amounts.min_out, sigs)
@@ -1388,9 +1399,11 @@ class TxCore:
         else:
             raise TxError("unknown_target", "transaction target is not an rhpools contract")
         fill = Fill(tx_hash, "confirmed", block, amounts, gas_used, gas_cost)
-        if self.trade_store is not None and (to in LP_TARGETS or (
-                shape.fee_recipient.lower() == self.policy.fee_recipient.lower()
-                and shape.fee_bps == self.policy.fee_bps)):
+        # The quote's fee depends on the holder's tier, so a proven rhpools
+        # swap is one that pays the rhpools fee recipient, at any fee.
+        if self.trade_store is not None and (
+                to in LP_TARGETS
+                or shape.fee_recipient.lower() == self.policy.fee_recipient.lower()):
             if isinstance(shape, SwapShape):
                 sent = [{"token": "native" if shape.currency_in == NATIVE else shape.currency_in,
                          "amount": str(amounts.amount_in)}]

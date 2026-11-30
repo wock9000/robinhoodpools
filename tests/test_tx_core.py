@@ -194,12 +194,12 @@ def buy_intent(**kw) -> SwapIntent:
     return SwapIntent(**base)
 
 
-def v3_buy_simulation(amount_out: int):
+def v3_buy_simulation(amount_out: int, fee_bps: int = 75):
     def simulate(call, block):
         value = int(call["value"], 16)
-        fee = value * 75 // 10_000
+        fee = value * fee_bps // 10_000
         swapped = value - fee
-        out = amount_out if swapped == 10**18 - 10**18 * 75 // 10_000 else amount_out // 100
+        out = amount_out if swapped == 10**18 - 10**18 * fee_bps // 10_000 else amount_out // 100
         logs = [
             transfer(NATIVE_TRACE, WALLET, UR, value),
             transfer(NATIVE_TRACE, UR, FEE_TO, fee),
@@ -667,14 +667,24 @@ def test_prepare_requires_erc20_allowance_and_permit(core, rpc):
     typed = quote.step("permit").typed_data
     assert typed["message"]["details"] == {"token": USDG, "amount": str(10**9), "expiration": str(quote.deadline), "nonce": "3"}
     assert typed["message"]["sigDeadline"] == str(quote.deadline) and typed["message"]["spender"] == UR
-    assert int(approve["data"][-64:], 16) == tc.MAX_UINT256
+    # Permit2 gets exactly this trade's amount, never an unlimited allowance.
+    assert int(approve["data"][-64:], 16) == 10**9
+    assert approve["data"][10:74] == PERMIT2[2:].rjust(64, "0")
     assert int(typed["message"]["details"]["amount"]) == 10**9
     assert int(typed["message"]["details"]["expiration"]) <= quote.deadline
     assert int(typed["message"]["sigDeadline"]) <= quote.deadline
     with pytest.raises(TxError) as err:
         core.prepare(quote.quote_id, WALLET, Signatures(permit=b"\x01" * 65))
     assert err.value.code == "approve_pending"
+    # A leftover unlimited allowance is shrunk to the exact amount first.
     rpc.allowances[(USDG, WALLET, PERMIT2)] = 1 << 200
+    with pytest.raises(TxError) as err:
+        core.prepare(quote.quote_id, WALLET, Signatures())
+    assert err.value.code == "approve_pending"
+    shrink = core.quote(buy_intent(quote_currency=USDG, amount_in=10**9))
+    assert [s.kind for s in shrink.steps] == ["approve", "permit", "send"]
+    assert int(shrink.step("approve").tx["data"][-64:], 16) == 10**9
+    rpc.allowances[(USDG, WALLET, PERMIT2)] = 10**9
     with pytest.raises(TxError) as err:
         core.prepare(quote.quote_id, WALLET, Signatures())
     assert err.value.code == "permit_required"
@@ -922,6 +932,28 @@ def test_receipt_persists_only_proven_rhpools_swaps_once(core, rpc, tmp_path):
     rpc.receipts[foreign_hash] = rpc.receipts[tx_hash]
     assert core.receipt(foreign_hash, WALLET).status == "confirmed"
     assert [row["hash"] for row in store.history(WALLET)] == [tx_hash]
+
+
+@pytest.mark.parametrize("tier_bps", [50, 100])
+def test_receipt_persists_swaps_at_the_holders_tier_fee(core, rpc, tmp_path, tier_bps):
+    # Quotes use the caller's tier fee; the receipt must still recognise the
+    # swap as rhpools' own and store it.
+    store = TradeStore(tmp_path / "trades.sqlite")
+    core.trade_store = store
+    rpc.simulate = v3_buy_simulation(4_000_000, fee_bps=tier_bps)
+    quote = core.quote(buy_intent(), policy=replace(core.policy, fee_bps=tier_bps))
+    tx = core.prepare(quote.quote_id, WALLET, Signatures()).transaction
+    tx_hash = "0x" + "cc" * 32
+    fee = 10**18 * tier_bps // 10_000
+    rpc.txs[tx_hash] = {"from": WALLET, "to": UR, "input": tx["data"], "value": tx["value"]}
+    rpc.receipts[tx_hash] = {"status": "0x1", "blockNumber": hex(101), "gasUsed": hex(140_000),
+                             "effectiveGasPrice": hex(10**8),
+                             "logs": [v3_swap_log(V3_POOL, 10**18 - fee, -3_999_000),
+                                      transfer(PIPEDOG, V3_POOL, WALLET, 3_999_000)]}
+    assert core.receipt(tx_hash, WALLET).status == "confirmed"
+    persisted = store.history(WALLET)
+    assert [row["hash"] for row in persisted] == [tx_hash]
+    assert persisted[0]["fee"] == {"currency": "native", "amount": str(fee)}
 
 
 def test_receipt_records_lp_manager_fill(core, rpc, tmp_path):
