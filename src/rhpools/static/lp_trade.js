@@ -1,6 +1,7 @@
 (function () {
   "use strict";
   const CHAIN_ID = 4663;
+  const CHAIN_HEX = "0x1237";
   const NATIVE = "0x0000000000000000000000000000000000000000";
   const WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73";
   const USDG = "0x5fc5360d0400a0fd4f2af552add042d716f1d168";
@@ -375,6 +376,18 @@
     throw { message: "batch status not confirmed after 3 minutes" };
   }
 
+  // Every wallet send re-reads the wallet's chain and pins chainId, so a
+  // network switch during the approve/permit/prepare prompts aborts instead
+  // of sending the same calldata and value on another chain.
+  async function sendOnChain(tx) {
+    const chain = Number(await window.ethereum.request({ method: "eth_chainId" }));
+    if (chain !== CHAIN_ID) throw new Error("wallet is on chain " + chain + "; switch back to chain " + CHAIN_ID + " and retry");
+    if (tx.chainId != null && Number(tx.chainId) !== CHAIN_ID) throw new Error("transaction is not for chain " + CHAIN_ID);
+    const params = { from: tx.from, to: tx.to, data: tx.data, value: tx.value, chainId: CHAIN_HEX };
+    if (tx.gas != null) params.gas = tx.gas;
+    return window.ethereum.request({ method: "eth_sendTransaction", params: [params] });
+  }
+
   async function execute() {
     let quote = state.quote;
     if (!quote) return;
@@ -396,9 +409,11 @@
           render();
           let id;
           try {
+            const chain = Number(await window.ethereum.request({ method: "eth_chainId" }));
+            if (chain !== CHAIN_ID) throw new Error("wallet is on chain " + chain + "; switch back to chain " + CHAIN_ID + " and retry");
             id = await window.ethereum.request({
               method: "wallet_sendCalls",
-              params: [{ version: "2.0.0", chainId: "0x1237", from: wallet, atomicRequired: true,
+              params: [{ version: "2.0.0", chainId: CHAIN_HEX, from: wallet, atomicRequired: true,
                 calls: prepared.calls.map(({ to, data, value, gas }) => ({ to, data, value, gas })) }],
             });
           } catch (error) {
@@ -418,7 +433,7 @@
       for (const step of quote.steps.filter((item) => item.kind === "approve")) {
         state.phase = "approving";
         render();
-        const hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [step.tx] });
+        const hash = await sendOnChain(step.tx);
         await waitWalletReceipt(hash);
       }
       if (quote.expires_at - Date.now() / 1000 < 20 || quote.steps.some((item) => item.kind === "approve")) {
@@ -441,7 +456,7 @@
       state.phase = "confirming";
       render();
       const tx = prepared.transaction;
-      state.hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [{ from: tx.from, to: tx.to, data: tx.data, value: tx.value, gas: tx.gas }] });
+      state.hash = await sendOnChain(tx);
       state.phase = "pending";
       clearInterval(requoteTimer);
       requoteTimer = null;
@@ -853,11 +868,11 @@
     }
     if (state.txStatus && !state.txStatus.enabled) return { label: state.txStatus.reason || "trading is not enabled", disabled: true };
     const busyLabels = {
-      approving: "approve " + symbolOf(currencyIn()) + " in wallet (once per token)…",
+      approving: "approve exactly this trade's " + symbolOf(currencyIn()) + " in wallet…",
       permit: "sign permit in wallet…", preparing: "checking the exact transaction…",
       confirming: "confirm " + (state.mode === "lp" ? "liquidity change" : state.side) + " in wallet…", pending: "pending on chain…",
     };
-    if (state.mode === "lp") busyLabels.approving = "approve pool tokens in wallet…";
+    if (state.mode === "lp") busyLabels.approving = "approve exactly this deposit's pool tokens in wallet…";
     if (busyLabels[state.phase]) return { label: busyLabels[state.phase], disabled: true };
     if (state.phase === "confirmed" || state.phase === "failed") return { label: "new trade", action: reset };
     if (state.mode === "lp") {

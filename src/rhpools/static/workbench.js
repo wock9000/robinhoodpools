@@ -5,6 +5,8 @@
   const ALLOCATION_API = "/api/lp/allocation";
   const CHAIN_ID = 4663;
   const CHAIN_HEX = "0x1237";
+  // A pool reads as live only while its last swap is this recent.
+  const LIVE_SWAP_MS = 10 * 60 * 1000;
   const DEFAULT_POOL = "0xd4eb21209c4d6093f80b5b84f5c45cc093ea14a3";
   const USDG = "0x5fc5360d0400a0fd4f2af552add042d716f1d168";
   const MAX_TICK = 887272;
@@ -334,6 +336,11 @@
     return `${date.toISOString().slice(0, 19).replace("T", " ")}Z`;
   }
 
+  function swapIsLive(lastSwapAt, nowMs) {
+    const millis = timestampMs(lastSwapAt);
+    return millis != null && nowMs - millis <= LIVE_SWAP_MS;
+  }
+
   function errorMessage(error) {
     if (!error) return "Unknown error";
     if (error.name === "AbortError") return "Request cancelled";
@@ -500,7 +507,7 @@
     const value = el("span", "pool-row-value");
     value.append(el("strong", "", row.swaps_1h == null ? "—" : Number(row.swaps_1h).toLocaleString()), el("small", "", row.swaps_1h == null ? "Not indexed" : "swaps / 1h"));
 
-    const activity = el("span", `pool-row-activity${row.last_swap_at ? " is-live" : ""}`);
+    const activity = el("span", `pool-row-activity${swapIsLive(row.last_swap_at, Date.now()) ? " is-live" : ""}`);
     activity.append(el("i"), document.createTextNode(row.last_swap_at ? `Last swap ${formatTime(row.last_swap_at)}` : "No recent swap coverage"));
     button.append(main, value, activity);
     button.addEventListener("click", () => selectPool(row));
