@@ -14,7 +14,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wai
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from functools import lru_cache
-from itertools import groupby, islice
+from itertools import chain, groupby, islice
 import json
 import logging
 import math
@@ -25,7 +25,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Iterable, NamedTuple, Sequence
+from typing import Any, Iterable, Iterator, NamedTuple, Sequence
 
 from .lp_math import principal_raw
 from .lp_market_protocols import core_position_key
@@ -72,6 +72,8 @@ _EXPENSIVE_POSITION_EVENTS = 1_000
 _REPLAY_COOLDOWN_SECONDS_PER_EVENT = 0.1
 _REPLAY_COOLDOWN_MAX_SECONDS = 3_600.0
 _REPLAY_COST_CACHE_LIMIT = 8_192
+# Rows fetched per step while streaming a position's history.
+_EVENT_FETCH_ROWS = 512
 # Replay cost is the number of events a prepare re-reads. Appends only re-read
 # their unprojected tail and cost-only rows re-read nothing. Counting stops one
 # past the budget: a 70k-event history is over budget whether it has 5k or 70k
@@ -2296,17 +2298,20 @@ class AccountBook:
                         position_key, int(pending["generation"]), epoch,
                         writes, tx_hashes,
                     )
-            events = self._event_rows(conn, position_key)
-            if self._history_truncated(conn, position_key, events):
+            # Stream the history: a full replay holds one block of events,
+            # not every parsed event of the position.
+            events = self._iter_event_rows(conn, position_key)
+            first = next(events, None)
+            if self._history_truncated(conn, position_key, first):
                 # Keep the stored results; publish only the gas refresh.
                 return _PreparedProjection(
                     position_key, int(pending["generation"]), epoch,
                     None, tx_hashes,
                 )
             writes = _ReplayWrites(position_key)
-            if events:
+            if first is not None:
                 self._derive(
-                    conn, position_key, events, None,
+                    conn, position_key, chain((first,), events), None,
                     refresh_values=False, writes=writes, flush_writes=False,
                 )
             writes.prepare(conn)
@@ -3221,22 +3226,32 @@ class AccountBook:
     def _event_rows(self, conn: sqlite3.Connection, key: str,
                     ids: Sequence[int] | None = None,
                     ancestor: int | None = None) -> list[dict[str, Any]]:
+        return list(self._iter_event_rows(conn, key, ids, ancestor))
+
+    @staticmethod
+    def _iter_event_rows(conn: sqlite3.Connection, key: str,
+                         ids: Sequence[int] | None = None,
+                         ancestor: int | None = None) -> Iterator[dict[str, Any]]:
         clauses = ["k.position_key=?"]
         args: list[Any] = [key]
         if ids is not None:
             if not ids:
-                return []
+                return
             clauses.append("e.id IN (" + ",".join("?" for _ in ids) + ")")
             args.extend(ids)
         if ancestor is not None:
             clauses.append("e.block_number<=?")
             args.append(ancestor)
-        sql = (
+        cursor = conn.execute(
             f"SELECT {_EVENT_SELECT} FROM lp_accounting_event_keys k "
             "JOIN events e ON e.id=k.event_id WHERE " + " AND ".join(clauses) +
-            " ORDER BY e.block_number,e.tx_index,e.log_index,e.id"
+            " ORDER BY e.block_number,e.tx_index,e.log_index,e.id",
+            args,
         )
-        return _dict_rows(conn.execute(sql, args))
+        names = [item[0] for item in cursor.description or ()]
+        while rows := cursor.fetchmany(_EVENT_FETCH_ROWS):
+            for row in rows:
+                yield dict(zip(names, row))
 
     def _append_position(
         self, conn: sqlite3.Connection, key: str, event_ids: Sequence[int], *,
@@ -3287,12 +3302,14 @@ class AccountBook:
         self, conn: sqlite3.Connection, key: str, ancestor: int | None = None, *,
         refresh_values: bool = True, clear: bool = True,
     ) -> tuple[set[str], set[str]]:
-        events = self._event_rows(conn, key, ancestor=ancestor)
-        if self._history_truncated(conn, key, events):
+        events = self._iter_event_rows(conn, key, ancestor=ancestor)
+        first = next(events, None)
+        if self._history_truncated(conn, key, first):
             return set(), set()
-        if events:
+        if first is not None:
             return self._derive(
-                conn, key, events, None, refresh_values=refresh_values,
+                conn, key, chain((first,), events), None,
+                refresh_values=refresh_values,
                 writes=_ReplayWrites(key) if clear else None,
             )
         if clear:
@@ -3311,7 +3328,7 @@ class AccountBook:
 
     def _history_truncated(
         self, conn: sqlite3.Connection, key: str,
-        events: Sequence[Mapping[str, Any]],
+        first: Mapping[str, Any] | None,
     ) -> bool:
         """True when retention pruning removed events a full replay needs.
 
@@ -3331,7 +3348,7 @@ class AccountBook:
         ).fetchone()
         if opened is None or int(opened[0]) >= floor:
             return False
-        first = events[0] if events else None
+        # ``first`` is the earliest event a replay would see.
         if first is not None and (
             int(first["block_number"]), int(first["tx_index"]), int(first["log_index"]),
         ) <= (int(opened[0]), int(opened[1]), int(opened[2])):
@@ -3379,62 +3396,68 @@ class AccountBook:
 
     def _derive(
         self, conn: sqlite3.Connection, key: str,
-        events: Sequence[dict[str, Any]], state: dict[str, Any] | None,
+        events: Iterable[dict[str, Any]], state: dict[str, Any] | None,
         *, refresh_values: bool = True,
         writes: _ReplayWrites | None = None,
         flush_writes: bool = True,
     ) -> tuple[set[str], set[str]]:
         pool_cache: dict[str, dict[str, Any]] = {}
-        state_events: dict[int, list[int]] = defaultdict(list)
-        prepared_events: list[dict[str, Any]] = []
-        for index, source_event in enumerate(events):
-            event = source_event
-            data = _json(event.get("data"))
-            event["data"] = data
-            prepared_events.append(event)
-            if (_event_position_state(data, "before") is not None
-                    or _event_position_state(data, "after") is not None):
-                state_events[int(event.get("block_number") or 0)].append(index)
-        if state is None:
-            state = self._new_state(key, prepared_events[0])
-        if writes is not None:
-            writes.restore_episode_identity(conn, state)
-        # V3 manager transactions emit the pool event before the ERC-721 mint
-        # and the final Collect before the ERC-721 burn.  Those verified
-        # transfers prove the missing boundary state even though their logs
-        # follow the financial event.
-        first_add_by_tx: dict[tuple[int, int, str], dict[str, Any]] = {}
-        last_collect_by_tx: dict[tuple[int, int, str], dict[str, Any]] = {}
-        for event in prepared_events:
-            tx = (
-                int(event.get("block_number") or 0),
-                int(event.get("tx_index") or 0),
-                str(event.get("tx_hash") or "").lower(),
-            )
-            kind = str(event.get("kind") or "").lower()
-            if kind == "add":
-                first_add_by_tx.setdefault(tx, event)
-            elif kind == "collect":
-                last_collect_by_tx[tx] = event
-            elif kind == "transfer":
+        restored = False
+        # Every look-ahead below is keyed by block, so an ordered history is
+        # replayed one block at a time without holding the whole position.
+        for _block, block_events in groupby(
+            events, key=lambda event: int(event.get("block_number") or 0),
+        ):
+            prepared_events = list(block_events)
+            state_indices: list[int] = []
+            for index, event in enumerate(prepared_events):
+                data = _json(event.get("data"))
+                event["data"] = data
+                if (_event_position_state(data, "before") is not None
+                        or _event_position_state(data, "after") is not None):
+                    state_indices.append(index)
+            if state is None:
+                state = self._new_state(key, prepared_events[0])
+            if not restored:
+                restored = True
+                if writes is not None:
+                    writes.restore_episode_identity(conn, state)
+            # V3 manager transactions emit the pool event before the ERC-721
+            # mint and the final Collect before the ERC-721 burn.  Those
+            # verified transfers prove the missing boundary state even though
+            # their logs follow the financial event.
+            first_add_by_tx: dict[tuple[int, str], dict[str, Any]] = {}
+            last_collect_by_tx: dict[tuple[int, str], dict[str, Any]] = {}
+            for event in prepared_events:
+                tx = (
+                    int(event.get("tx_index") or 0),
+                    str(event.get("tx_hash") or "").lower(),
+                )
+                kind = str(event.get("kind") or "").lower()
+                if kind == "add":
+                    first_add_by_tx.setdefault(tx, event)
+                elif kind == "collect":
+                    last_collect_by_tx[tx] = event
+                elif kind == "transfer":
+                    data = event["data"]
+                    if _flag(data.get("mint")) and tx in first_add_by_tx:
+                        first_add_by_tx[tx]["data"]["_verified_mint_after"] = True
+                    if _flag(data.get("burn")) and tx in last_collect_by_tx:
+                        last_collect_by_tx[tx]["data"]["_verified_burn_after"] = True
+            for index, event in enumerate(prepared_events):
                 data = event["data"]
-                if _flag(data.get("mint")) and tx in first_add_by_tx:
-                    first_add_by_tx[tx]["data"]["_verified_mint_after"] = True
-                if _flag(data.get("burn")) and tx in last_collect_by_tx:
-                    last_collect_by_tx[tx]["data"]["_verified_burn_after"] = True
-        for index, event in enumerate(prepared_events):
-            data = event["data"]
-            indices = state_events.get(int(event.get("block_number") or 0), [])
-            if indices:
-                if index != indices[0]:
-                    data.pop("position_before", None)
-                if index != indices[-1]:
-                    data.pop("position_after", None)
-            pool_id = event.get("pool_id") or state.get("pool_id")
-            if pool_id and pool_id not in pool_cache:
-                pool_cache[str(pool_id)] = self._pool_row(conn, str(pool_id))
-            pool = pool_cache.get(str(pool_id), {}) if pool_id else {}
-            self._process_event(conn, state, event, data, pool, writes)
+                if state_indices:
+                    if index != state_indices[0]:
+                        data.pop("position_before", None)
+                    if index != state_indices[-1]:
+                        data.pop("position_after", None)
+                pool_id = event.get("pool_id") or state.get("pool_id")
+                if pool_id and pool_id not in pool_cache:
+                    pool_cache[str(pool_id)] = self._pool_row(conn, str(pool_id))
+                pool = pool_cache.get(str(pool_id), {}) if pool_id else {}
+                self._process_event(conn, state, event, data, pool, writes)
+        if state is None:
+            raise ValueError(f"accounting replay of {key} has no events")
         active = state.get("active_episode")
         if isinstance(active, Mapping):
             self._save_episode(conn, dict(active), writes)
