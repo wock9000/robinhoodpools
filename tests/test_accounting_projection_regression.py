@@ -299,6 +299,66 @@ def test_burn_reorg_reopens_position_without_serving_superseded_state(tmp_path):
         store.close()
 
 
+def _ledger(store: MarketStore, key: str) -> dict[str, list[tuple]]:
+    conn = store.read()
+    return {
+        table: [
+            tuple(row) for row in conn.execute(
+                f"SELECT * FROM {table} WHERE position_key=? ORDER BY 1,2", (key,),
+            )
+        ]
+        for table in (
+            "lp_accounting_effects", "lp_accounting_episodes",
+            "lp_ownership_intervals", "lp_accounting_positions",
+        )
+    }
+
+
+def test_full_replay_streams_history_one_block_at_a_time(tmp_path, monkeypatch):
+    store, book = _deferred_book(tmp_path)
+    try:
+        first = header(100)
+        store.ingest([first], opened(first, UNISWAP_V3_POSITION_MANAGER))
+        second = header(101)
+        store.ingest([second], burned(second, UNISWAP_V3_POSITION_MANAGER))
+        drain(book)
+        published = _ledger(store, UNISWAP_KEY)
+        assert published["lp_accounting_effects"]
+
+        # Fetch one row at a time and record how far the cursor runs ahead of
+        # the replay: never past the block being replayed.
+        monkeypatch.setattr(accounting, "_EVENT_FETCH_ROWS", 1)
+        streamed: list[int] = []
+        lead: list[int] = []
+        source = AccountBook._iter_event_rows
+
+        def counted(*args, **kwargs):
+            for event in source(*args, **kwargs):
+                streamed.append(int(event["block_number"]))
+                yield event
+
+        process = AccountBook._process_event
+        processed: list[int] = []
+
+        def replay(self, conn, state, event, data, pool, writes=None):
+            processed.append(int(event["block_number"]))
+            lead.append(len(streamed) - len(processed))
+            return process(self, conn, state, event, data, pool, writes)
+
+        monkeypatch.setattr(AccountBook, "_iter_event_rows", staticmethod(counted))
+        monkeypatch.setattr(AccountBook, "_process_event", replay)
+        with store.transaction() as conn:
+            book._rebuild_position(conn, UNISWAP_KEY, refresh_values=False)
+        assert processed == [100, 100, 101, 101, 101]
+        # Block 100 holds two events and block 101 three. Materializing the
+        # history would run four rows ahead; grouping reads at most the rest
+        # of the current block plus the row that ends it.
+        assert max(lead) == 2
+        assert _ledger(store, UNISWAP_KEY) == published
+    finally:
+        store.close()
+
+
 def test_backfilled_history_marks_pending_without_discarding_tail_state(tmp_path):
     store, book = _deferred_book(tmp_path)
     try:
